@@ -1,15 +1,8 @@
 // Runtime
 
-export { appendLedger, loadLedger } from "./context/compaction-ledger";
-export { ContextCompactor } from "./context/compactor";
 // Context
 export { type ContextAction, ContextManager } from "./context/manager";
-export type {
-  CompactionLedgerEntry,
-  CompactionSummary,
-  ContextBudget,
-  DocumentMap,
-} from "./context/types";
+export type { ContextBudget, DocumentMap } from "./context/types";
 export type {
   Disposable,
   DocumentScope,

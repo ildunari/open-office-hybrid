@@ -1,6 +1,5 @@
 import { Type } from "@sinclair/typebox";
 import { safeRun } from "../pptx/slide-zip";
-import { buildVerifySlidesPayload } from "./output-shaping";
 import { defineTool, toolError, toolSuccess } from "./types";
 
 /* global PowerPoint */
@@ -137,7 +136,7 @@ export const verifySlidesTool = defineTool({
         return { slides: results };
       });
 
-      return toolSuccess(buildVerifySlidesPayload(result.slides));
+      return toolSuccess({ success: true, result });
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Failed to verify slides";

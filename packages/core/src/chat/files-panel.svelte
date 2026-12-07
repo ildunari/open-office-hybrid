@@ -82,24 +82,23 @@
     try {
       const vfs = getVfs();
       const allPaths = vfs.getAllPaths();
-      const stats = await Promise.all(
-        allPaths.map(async (path) => {
-          if (!isUserFile(path)) return null;
-          try {
-            const stat = await vfs.stat(path);
-            if (!stat.isFile) return null;
-            return {
+      const result: VfsFile[] = [];
+
+      for (const path of allPaths) {
+        if (!isUserFile(path)) continue;
+        try {
+          const stat = await vfs.stat(path);
+          if (stat.isFile) {
+            result.push({
               path,
               name: path.split("/").pop() ?? path,
               size: stat.size,
-            } satisfies VfsFile;
-          } catch {
-            return null;
+            });
           }
-        }),
-      );
-
-      const result = stats.filter((file): file is VfsFile => file !== null);
+        } catch {
+          // skip invalid entries
+        }
+      }
 
       result.sort((a, b) => a.path.localeCompare(b.path));
       files = result;
