@@ -150,6 +150,13 @@ The Hybrid add-in has isolated storage (`OpenWordHybridDB_v1`, `openword-hybrid-
 - No JSDoc comments on functions
 - Run `pnpm format` before committing
 
+## Housekeeping
+
+- Delete stale build output (`packages/*/dist/`, `*.tsbuildinfo`) and local scratch (`tmp/`, including `tmp/word-hybrid-review/` from `scripts/word-hybrid-review.sh`, `headless-test/`, `/tmp/openword-hybrid-*.log`, bridge `--out` screenshots) once verified. Releases are built by the `release-*.yml` workflows, so keep no local release bundles.
+- Prune old Word benchmark runs in `packages/sdk/tests/word-benchmark/artifacts/`, keeping only the latest run you are comparing against; keep the tracked `artifacts/live-review/` baseline.
+- Remove superseded handoffs, reports, and session prompts in `docs/plans/`, `docs/ai/`, `docs/testing/`, and `.factory/validation/`, and drop finished items from `TODO.md` and `hybrid-integration-ledger.md` instead of letting them go stale.
+- When commands, ports, add-in IDs, paths, or setup change, update `README.md`, `packages/bridge/README.md`, the affected package `CHANGELOG.md` under `## [Unreleased]`, and this file in the same change.
+
 ## Release Workflow
 
 Each app is released independently with its own version tag, changelog, and Cloudflare Pages project.
