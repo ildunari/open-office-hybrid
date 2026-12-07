@@ -7,7 +7,12 @@ import {
   type RuntimeAdapter,
   type RuntimeState,
 } from "../src/runtime";
-import { inferTaskClassification } from "../src/planning";
+import { buildDefaultPlan, inferTaskClassification } from "../src/planning";
+import {
+  getLatestTaskRecord,
+  listThreadSummaries,
+  loadVfsFiles,
+} from "../src/storage/db";
 import { configureNamespace } from "../src/storage/namespace";
 import { resetVfs, setStaticFiles } from "../src/vfs";
 
@@ -137,6 +142,9 @@ function runtimeInternals(runtime: AgentRuntime) {
         resultText: string;
         timestamp: number;
       }) => void;
+      setMode: (mode: string) => void;
+      setExecutionDiagnostics: (diagnostics: Record<string, unknown>) => void;
+      completeTask: (summary?: string) => Record<string, unknown> | null;
       setHandoff: (handoff: Record<string, unknown> | null) => void;
       persist: (sessionId: string) => Promise<unknown>;
     };
@@ -150,9 +158,14 @@ function runtimeInternals(runtime: AgentRuntime) {
       ) => void;
     };
     planManager: {
-      hydrate: (plan: ReturnType<typeof createPlan>) => void;
+      replacePlan: (plan: ReturnType<typeof createPlan>) => void;
+      getActivePlan: () => ReturnType<typeof createPlan> | null;
       persist: (sessionId: string) => Promise<unknown>;
     };
+    deriveExecutionDiagnostics: (
+      task: Record<string, unknown> | null,
+    ) => Record<string, unknown>;
+    maybeInterruptNoWriteLoop: () => Promise<boolean>;
     update: (partial: Partial<RuntimeState>) => void;
   };
 }
@@ -252,7 +265,7 @@ describe("AgentRuntime", () => {
     runtime.dispose();
   });
 
-  it("clearMessages resets state", () => {
+  it("clearMessages resets state", async () => {
     const runtime = new AgentRuntime(createAdapter());
 
     runtime.applyConfig({
@@ -266,7 +279,7 @@ describe("AgentRuntime", () => {
       expandToolCalls: false,
     });
 
-    runtime.clearMessages();
+    await runtime.clearMessages();
     const state = runtime.getState();
     expect(state.messages).toEqual([]);
     expect(state.error).toBeNull();
@@ -790,6 +803,66 @@ describe("AgentRuntime", () => {
     runtime.dispose();
   });
 
+  it("persists awaiting-approval tasks before returning from sendMessage", async () => {
+    const runtime = new AgentRuntime(createAdapter());
+    await runtime.init();
+    runtime.applyConfig({
+      provider: "openai",
+      apiKey: "sk-test",
+      model: "gpt-4o-mini",
+      useProxy: false,
+      proxyUrl: "",
+      thinking: "none",
+      followMode: true,
+      expandToolCalls: false,
+    });
+
+    const internals = runtimeInternals(runtime) as typeof runtimeInternals extends (
+      runtime: AgentRuntime,
+    ) => infer R
+      ? R & {
+          buildHandoff: (
+            task: Record<string, unknown>,
+            resumeMessage: string,
+          ) => Promise<Record<string, unknown>>;
+        }
+      : never;
+
+    const classification = inferTaskClassification("Rewrite the introduction");
+    internals.taskClassifier.classify = async () => classification;
+    internals.estimateScopeRisk = async () => ({
+      level: "high",
+      destructive: false,
+      requiresApproval: true,
+      reasons: ["Approval required"],
+      scopeSummary: "document scope",
+      constraints: ["Preserve formatting."],
+      expectedEffects: ["Content changes only in requested scope."],
+    });
+    internals.buildHandoff = async (task, resumeMessage) => ({
+      kind: "approval",
+      resumeMessage,
+      taskId: String(task.id),
+    });
+
+    await runtime.sendMessage("Rewrite the introduction");
+
+    const currentSession = runtime.getState().currentSession;
+    expect(currentSession).not.toBeNull();
+
+    const [taskRecord, vfsFiles, threads] = await Promise.all([
+      getLatestTaskRecord(currentSession!.id),
+      loadVfsFiles(currentSession!.id),
+      listThreadSummaries(currentSession!.id),
+    ]);
+
+    expect(taskRecord?.task.approvalPending).toBe(true);
+    expect(taskRecord?.task.mode).toBe("awaiting_approval");
+    expect(vfsFiles.some((file) => file.path === "/.oa/context/requirements.json")).toBe(true);
+    expect(threads.length).toBeGreaterThan(0);
+    runtime.dispose();
+  });
+
   it("init loads session and skills", async () => {
     const runtime = new AgentRuntime(createAdapter());
     await runtime.init();
@@ -903,6 +976,205 @@ describe("AgentRuntime", () => {
     const state = runtime.getState();
     expect(state.uploads).toHaveLength(1);
     expect(state.uploads[0].size).toBe(20);
+    runtime.dispose();
+  });
+
+  it("blocks a Word mutation task that keeps reading without a write", async () => {
+    const runtime = new AgentRuntime(
+      createAdapter({
+        hostApp: "word",
+      }),
+    );
+    await runtime.init();
+
+    const internals = runtimeInternals(runtime);
+    const classification = inferTaskClassification(
+      "Rewrite the whole document and fix formatting issues.",
+    );
+    internals.planManager.replacePlan(
+      createPlan({
+        userRequest: "Rewrite the whole document and fix formatting issues.",
+        classification,
+        approvalRequired: false,
+      }),
+    );
+    internals.taskTracker.beginTask(
+      "Rewrite the whole document and fix formatting issues.",
+      classification,
+      {
+        mode: "execute",
+        constraints: ["Preserve formatting."],
+        expectedEffects: ["Write and reread the affected scope."],
+      },
+    );
+    internals.taskTracker.recordToolExecution({
+      toolCallId: "tc-1",
+      toolName: "get_document_structure",
+      isError: false,
+      resultText: "ok",
+      timestamp: 1,
+    });
+    internals.taskTracker.recordToolExecution({
+      toolCallId: "tc-2",
+      toolName: "get_document_text",
+      isError: false,
+      resultText: "ok",
+      timestamp: 2,
+    });
+    internals.taskTracker.recordToolExecution({
+      toolCallId: "tc-3",
+      toolName: "get_ooxml",
+      isError: false,
+      resultText: "ok",
+      timestamp: 3,
+    });
+    internals.taskTracker.recordToolExecution({
+      toolCallId: "tc-4",
+      toolName: "get_document_text",
+      isError: false,
+      resultText: "ok",
+      timestamp: 4,
+    });
+    internals.update({
+      isStreaming: true,
+      mode: "execute",
+      lastPromptNotes: ["Large range detected; work from a bounded working set."],
+      activePlan: internals.planManager.getActivePlan(),
+      activeTask: internals.taskTracker.getCurrentTask() as any,
+    });
+    (runtime as any).isStreaming = true;
+
+    const interrupted = await internals.maybeInterruptNoWriteLoop();
+    const state = runtime.getState();
+
+    expect(interrupted).toBe(true);
+    expect(state.mode).toBe("blocked");
+    expect(state.handoff?.nextRecommendedAction).toContain(
+      "Inspection budget exhausted before first write",
+    );
+    expect(
+      state.activeTask?.executionDiagnostics?.noWriteLoopDetected,
+    ).toBe(true);
+    runtime.dispose();
+  });
+
+  it("does not block once a Word mutation task has already written and reread", async () => {
+    const runtime = new AgentRuntime(
+      createAdapter({
+        hostApp: "word",
+      }),
+    );
+    await runtime.init();
+
+    const internals = runtimeInternals(runtime);
+    const classification = inferTaskClassification(
+      "Rewrite the introduction and preserve formatting.",
+    );
+    internals.planManager.replacePlan(
+      buildDefaultPlan(
+        "Rewrite the introduction and preserve formatting.",
+        classification,
+      ),
+    );
+    internals.taskTracker.beginTask(
+      "Rewrite the introduction and preserve formatting.",
+      classification,
+      {
+        mode: "execute",
+      },
+    );
+    internals.taskTracker.recordToolExecution({
+      toolCallId: "tc-1",
+      toolName: "get_document_text",
+      isError: false,
+      resultText: "ok",
+      timestamp: 1,
+    });
+    internals.taskTracker.recordToolExecution({
+      toolCallId: "tc-2",
+      toolName: "execute_office_js",
+      isError: false,
+      resultText: "ok",
+      timestamp: 2,
+    });
+    internals.taskTracker.recordToolExecution({
+      toolCallId: "tc-3",
+      toolName: "get_document_text",
+      isError: false,
+      resultText: "ok",
+      timestamp: 3,
+    });
+    internals.update({
+      isStreaming: true,
+      mode: "execute",
+      lastPromptNotes: ["Preserve formatting after the edit."],
+      activePlan: internals.planManager.getActivePlan(),
+      activeTask: internals.taskTracker.getCurrentTask() as any,
+    });
+    (runtime as any).isStreaming = true;
+
+    const interrupted = await internals.maybeInterruptNoWriteLoop();
+    const state = runtime.getState();
+
+    expect(interrupted).toBe(false);
+    expect(state.mode).toBe("execute");
+    expect(state.activeTask?.executionDiagnostics?.firstWriteAt).toBe(2);
+    runtime.dispose();
+  });
+
+  it("marks completed plans as done in the runtime summary", async () => {
+    const runtime = new AgentRuntime(
+      createAdapter({
+        hostApp: "word",
+      }),
+    );
+    await runtime.init();
+
+    const internals = runtimeInternals(runtime);
+    const classification = inferTaskClassification(
+      "Rewrite the introduction and preserve formatting.",
+    );
+    internals.planManager.replacePlan(
+      createPlan({
+        userRequest: "Rewrite the introduction and preserve formatting.",
+        classification,
+        approvalRequired: false,
+      }),
+    );
+    internals.taskTracker.beginTask(
+      "Rewrite the introduction and preserve formatting.",
+      classification,
+      {
+        mode: "execute",
+      },
+    );
+    internals.taskTracker.setExecutionDiagnostics({
+      preWriteReadCount: 1,
+      preWriteInspectionCount: 1,
+      scopeReadCount: 1,
+      writeCount: 1,
+      failedWriteCount: 0,
+      postWriteRereadCount: 1,
+      firstReadAt: 1,
+      firstWriteAt: 2,
+      planAdvancedBeyondInspection: true,
+    });
+    internals.update({
+      activePlan: internals.planManager.getActivePlan(),
+      activeTask: internals.taskTracker.getCurrentTask() as any,
+      mode: "execute",
+    });
+
+    internals.taskTracker.completeTask("done");
+    internals.update({
+      activePlan: internals.planManager.getActivePlan(),
+      activeTask: internals.taskTracker.getCurrentTask() as any,
+      mode: "completed",
+    });
+
+    expect(runtime.getRuntimeStateSlice().activePlanSummary?.activeStepIndex).toBe(
+      -1,
+    );
     runtime.dispose();
   });
 });

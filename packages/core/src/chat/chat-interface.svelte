@@ -39,6 +39,18 @@
     adapter: AppAdapter;
   }
 
+  type TaskpaneAutomation = {
+    submitPrompt: (
+      prompt: string,
+      options?: { freshSession?: boolean },
+    ) => Promise<{
+      submitted: boolean;
+      promptLength: number;
+      submissionMethod: "controller";
+      freshSession: boolean;
+    }>;
+  };
+
   let { adapter }: Props = $props();
 
   const controller = (() => {
@@ -59,6 +71,38 @@
 
   let theme = $state<Theme>(loadTheme());
 
+  function getTaskpaneAutomation(): TaskpaneAutomation {
+    return {
+      submitPrompt: async (prompt: string, options) => {
+        const trimmed = prompt.trim();
+        if (!trimmed) {
+          throw new Error("Automation prompt must not be empty");
+        }
+        if (controller.snapshot.isStreaming) {
+          throw new Error(
+            "Session is already streaming. Wait for the current run to finish before submitting another prompt.",
+          );
+        }
+        if (!controller.snapshot.providerConfig) {
+          throw new Error(
+            "Taskpane provider configuration is missing. Configure the taskpane before running live review automation.",
+          );
+        }
+
+        if (options?.freshSession) {
+          await controller.newSession();
+        }
+        void controller.sendMessage(trimmed);
+        return {
+          submitted: true,
+          promptLength: trimmed.length,
+          submissionMethod: "controller",
+          freshSession: Boolean(options?.freshSession),
+        };
+      },
+    };
+  }
+
   function loadTheme(): Theme {
     const saved = localStorage.getItem(THEME_KEY) as Theme | null;
     const initial =
@@ -68,6 +112,10 @@
         : "dark");
     document.documentElement.setAttribute("data-theme", initial);
     return initial;
+  }
+
+  function isLocalDevRuntime(): boolean {
+    return ["localhost", "127.0.0.1"].includes(window.location.hostname);
   }
 
   function toggleTheme() {
@@ -189,7 +237,29 @@
   });
 
   onDestroy(() => {
+    delete (
+      window as typeof window & {
+        __OFFICE_AGENTS_AUTOMATION__?: TaskpaneAutomation;
+      }
+    ).__OFFICE_AGENTS_AUTOMATION__;
     controller.dispose();
+  });
+
+  $effect(() => {
+    if (!isLocalDevRuntime()) return undefined;
+    (
+      window as typeof window & {
+        __OFFICE_AGENTS_AUTOMATION__?: TaskpaneAutomation;
+      }
+    ).__OFFICE_AGENTS_AUTOMATION__ = getTaskpaneAutomation();
+
+    return () => {
+      delete (
+        window as typeof window & {
+          __OFFICE_AGENTS_AUTOMATION__?: TaskpaneAutomation;
+        }
+      ).__OFFICE_AGENTS_AUTOMATION__;
+    };
   });
 
   const currentName = $derived(
@@ -376,7 +446,9 @@
         {#if activeTab === "chat" && $runtimeState.messages.length > 0}
           <button
             type="button"
-            onclick={() => controller.clearMessages()}
+            onclick={async () => {
+              await controller.clearMessages();
+            }}
             class="p-1.5 text-(--chat-text-muted) hover:text-(--chat-error) transition-colors"
             data-tooltip="Clear messages"
           >

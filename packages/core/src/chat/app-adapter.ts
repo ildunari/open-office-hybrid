@@ -40,7 +40,12 @@ export interface BridgeRuntimeStateLike {
     stepCount: number;
     activeStepIndex: number;
   } | null;
-  activeTaskSummary: { id: string; status: string; mode: string } | null;
+  activeTaskSummary: {
+    id: string;
+    status: string;
+    mode: string;
+    toolExecutionCount: number;
+  } | null;
   contextBudget: { usagePct: number; action: string };
   lastVerification: { status: string } | null;
   sessionStats: {
@@ -58,6 +63,7 @@ export interface BridgeRuntimeStateLike {
 export interface AppAdapter {
   hostApp?: HostApp;
   tools: AgentTool[];
+  bridgeEventSink?: (event: string, payload: Record<string, unknown>) => void;
   buildSystemPrompt: (skills: SkillMeta[]) => string;
   getDocumentId: () => Promise<string>;
   getDocumentMetadata?: () => Promise<{

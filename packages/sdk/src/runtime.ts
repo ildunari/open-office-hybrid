@@ -57,6 +57,7 @@ import {
   type CompletionArtifact,
   createUpdatePlanTool,
   type ExecutionPlan,
+  inferTaskClassification,
   PlanManager,
   TaskClassifier,
   type TaskRecord,
@@ -257,6 +258,17 @@ function buildWaitingState(
 }
 
 const MAX_POLICY_TRACE_ENTRIES = 25;
+const WORD_READ_TOOL_NAMES = new Set([
+  "get_document_text",
+  "get_document_structure",
+  "get_ooxml",
+  "get_paragraph_ooxml",
+]);
+const WORD_WRITE_TOOL_NAMES = new Set(["execute_office_js"]);
+const GENERIC_INSPECTION_TOOL_NAMES = new Set(["bash", "read"]);
+const NO_WRITE_LOOP_READ_LIMIT = 4;
+const NO_WRITE_LOOP_INSPECTION_LIMIT = 6;
+const NO_WRITE_LOOP_MS_LIMIT = 45_000;
 
 function createCapabilityBoundary(
   mode: CapabilityBoundaryMode,
@@ -322,6 +334,35 @@ function summarizeJson(value: unknown): string {
     : serialized;
 }
 
+function inferPlanStepIndex(
+  plan: ExecutionPlan | null,
+  task: TaskRecord | null,
+): number {
+  if (!plan) return -1;
+  if (task?.status === "completed" || task?.mode === "completed") return -1;
+  if (task?.mode === "verify") {
+    return plan.steps.findIndex((step) => step.kind === "verify");
+  }
+
+  const diagnostics = task?.executionDiagnostics;
+  if (diagnostics?.writeCount && diagnostics.writeCount > 0) {
+    if (diagnostics.postWriteRereadCount > 0) {
+      const verifyIndex = plan.steps.findIndex((step) => step.kind === "verify");
+      return verifyIndex >= 0 ? verifyIndex : plan.steps.length - 1;
+    }
+    return plan.steps.findIndex((step) => step.kind === "write");
+  }
+
+  if (diagnostics?.scopeReadCount && diagnostics.scopeReadCount > 0) {
+    const analyzeIndex = plan.steps.findIndex((step) => step.kind === "analyze");
+    return analyzeIndex >= 0 ? analyzeIndex : 0;
+  }
+
+  return plan.activeStepId
+    ? plan.steps.findIndex((step) => step.id === plan.activeStepId)
+    : -1;
+}
+
 export class AgentRuntime {
   private agent: Agent | null = null;
   private unsubscribeAgent: (() => void) | null = null;
@@ -350,6 +391,8 @@ export class AgentRuntime {
   private listeners: Set<StateListener> = new Set();
   private lastDocumentMetadata: object | null = null;
   private lastDocumentMetadataUpdatedAt: number | null = null;
+  private interruptedStreamingReason: "inspection_budget_exhausted" | null =
+    null;
   private state: RuntimeState;
 
   constructor(adapter: RuntimeAdapter) {
@@ -428,7 +471,12 @@ export class AgentRuntime {
       stepCount: number;
       activeStepIndex: number;
     } | null;
-    activeTaskSummary: { id: string; status: string; mode: string } | null;
+    activeTaskSummary: {
+      id: string;
+      status: string;
+      mode: string;
+      toolExecutionCount: number;
+    } | null;
     contextBudget: { usagePct: number; action: string };
     lastVerification: { status: string } | null;
     sessionStats: {
@@ -457,9 +505,7 @@ export class AgentRuntime {
             id: plan.id,
             status: plan.status,
             stepCount: plan.steps.length,
-            activeStepIndex: plan.activeStepId
-              ? plan.steps.findIndex((step) => step.id === plan.activeStepId)
-              : -1,
+            activeStepIndex: inferPlanStepIndex(plan, task),
           }
         : null,
       activeTaskSummary: task
@@ -467,6 +513,7 @@ export class AgentRuntime {
             id: task.id,
             status: task.status,
             mode: task.mode ?? "discuss",
+            toolExecutionCount: task.toolExecutions?.length ?? 0,
           }
         : null,
       contextBudget: s.contextBudgetState ?? { usagePct: 0, action: "none" },
@@ -898,6 +945,39 @@ export class AgentRuntime {
     return this.approveActivePlan();
   }
 
+  private async persistSessionState(sessionId = this.currentSessionId) {
+    if (!sessionId) return;
+
+    const activePlan = this.planManager.getActivePlan();
+    const activeTask = this.taskTracker.getCurrentTask();
+    const agentMessages = this.agent?.state.messages ?? [];
+    const vfsFiles = await snapshotVfs();
+
+    await Promise.all([
+      saveSession(sessionId, agentMessages),
+      saveVfsFiles(sessionId, vfsFiles),
+      this.planManager.persist(sessionId),
+      this.taskTracker.persist(sessionId),
+    ]);
+
+    const activeThreadId =
+      this.state.activeThreadId ?? this.state.threads[0]?.id ?? null;
+    if (activeThreadId) {
+      const thread =
+        this.state.threads.find((item) => item.id === activeThreadId) ??
+        this.buildRootThread(activeTask, activePlan);
+      await saveThreadSummary(sessionId, {
+        ...thread,
+        rootTaskId: activeTask?.id ?? thread.rootTaskId,
+        currentTaskId: activeTask?.id ?? thread.currentTaskId,
+        milestoneIds:
+          activePlan?.milestones.map((item) => item.id) ?? thread.milestoneIds,
+        updatedAt: Date.now(),
+      });
+      await this.loadThreadState(sessionId, activeTask, activePlan);
+    }
+  }
+
   private applyApprovalPolicy(
     classification: Awaited<ReturnType<TaskClassifier["classify"]>>,
     riskEstimate: ScopeRiskEstimate,
@@ -935,6 +1015,160 @@ export class AgentRuntime {
       this.state.capabilityBoundary.mode === "read_only" &&
       (classification.risk !== "none" || riskEstimate.destructive)
     );
+  }
+
+  private deriveExecutionDiagnostics(task: TaskRecord | null) {
+    const executions = task?.toolExecutions ?? [];
+    const successfulWrite = executions.find(
+      (execution) =>
+        WORD_WRITE_TOOL_NAMES.has(execution.toolName) && !execution.isError,
+    );
+    const firstRead = executions.find(
+      (execution) =>
+        WORD_READ_TOOL_NAMES.has(execution.toolName) && !execution.isError,
+    );
+    const preWriteReadCount = executions.filter((execution) => {
+      if (execution.isError || !WORD_READ_TOOL_NAMES.has(execution.toolName)) {
+        return false;
+      }
+      return successfulWrite ? execution.timestamp < successfulWrite.timestamp : true;
+    }).length;
+    const preWriteInspectionCount = executions.filter((execution) => {
+      if (execution.isError) return false;
+      if (
+        !WORD_READ_TOOL_NAMES.has(execution.toolName) &&
+        !GENERIC_INSPECTION_TOOL_NAMES.has(execution.toolName)
+      ) {
+        return false;
+      }
+      return successfulWrite ? execution.timestamp < successfulWrite.timestamp : true;
+    }).length;
+    const scopeReadCount = executions.filter((execution) => {
+      if (execution.isError || !WORD_READ_TOOL_NAMES.has(execution.toolName)) {
+        return false;
+      }
+      return successfulWrite ? execution.timestamp < successfulWrite.timestamp : true;
+    }).length;
+    const writeCount = executions.filter(
+      (execution) =>
+        WORD_WRITE_TOOL_NAMES.has(execution.toolName) && !execution.isError,
+    ).length;
+    const failedWriteCount = executions.filter(
+      (execution) =>
+        WORD_WRITE_TOOL_NAMES.has(execution.toolName) && execution.isError,
+    ).length;
+    const postWriteRereadCount = successfulWrite
+      ? executions.filter(
+          (execution) =>
+            !execution.isError &&
+            WORD_READ_TOOL_NAMES.has(execution.toolName) &&
+            execution.timestamp >= successfulWrite.timestamp,
+        ).length
+      : 0;
+    const activePlan = this.planManager.getActivePlan();
+    const planAdvancedBeyondInspection = Boolean(
+      activePlan?.steps.some(
+        (step) =>
+          (step.kind === "write" || step.kind === "verify") &&
+          (step.status === "active" || step.status === "completed"),
+      ) ||
+        activePlan?.activeStepId === "step-write" ||
+        activePlan?.activeStepId === "step-verify" ||
+        successfulWrite,
+    );
+
+    return {
+      preWriteReadCount,
+      preWriteInspectionCount,
+      scopeReadCount,
+      writeCount,
+      failedWriteCount,
+      postWriteRereadCount,
+      firstReadAt: firstRead?.timestamp,
+      firstWriteAt: successfulWrite?.timestamp,
+      planAdvancedBeyondInspection,
+    };
+  }
+
+  private isMutationCapableWordTask(task: TaskRecord | null): boolean {
+    if (this.adapter.hostApp !== "word" || !task) return false;
+    const classification =
+      this.planManager.getActivePlan()?.classification ??
+      inferTaskClassification(task.userRequest);
+    return classification.risk !== "none" || classification.needsPlan;
+  }
+
+  private async maybeInterruptNoWriteLoop() {
+    const task = this.taskTracker.getCurrentTask();
+    if (!this.isStreaming || !this.isMutationCapableWordTask(task) || !task) {
+      return false;
+    }
+
+    const diagnostics = this.deriveExecutionDiagnostics(task);
+    this.taskTracker.setExecutionDiagnostics(diagnostics);
+    this.update({ activeTask: this.taskTracker.getCurrentTask() });
+    const activeTask = this.taskTracker.getCurrentTask();
+    if (!activeTask || diagnostics.firstWriteAt) {
+      return false;
+    }
+
+    const hasScopeRead = diagnostics.scopeReadCount >= 1;
+    const elapsedMs = diagnostics.firstReadAt
+      ? Date.now() - diagnostics.firstReadAt
+      : 0;
+    const inspectionBudgetExceeded =
+      diagnostics.preWriteReadCount >= NO_WRITE_LOOP_READ_LIMIT ||
+      diagnostics.preWriteInspectionCount >= NO_WRITE_LOOP_INSPECTION_LIMIT ||
+      (elapsedMs >= NO_WRITE_LOOP_MS_LIMIT &&
+        diagnostics.preWriteInspectionCount >= 3);
+
+    if (
+      activeTask.approvalPending ||
+      this.state.mode === "blocked" ||
+      (!hasScopeRead &&
+        diagnostics.preWriteInspectionCount < NO_WRITE_LOOP_INSPECTION_LIMIT) ||
+      !inspectionBudgetExceeded
+    ) {
+      return false;
+    }
+
+    const reason =
+      `Inspection budget exhausted before first write after ${diagnostics.preWriteInspectionCount} inspection operations` +
+      `${elapsedMs > 0 ? ` and ${Math.round(elapsedMs / 1000)}s` : ""}. ` +
+      "Narrow to a bounded first write, reread the affected scope immediately, then continue.";
+    this.interruptedStreamingReason = "inspection_budget_exhausted";
+    this.appendPolicyTrace({
+      event: "task_paused",
+      outcome: "blocked",
+      reason,
+    });
+
+    this.taskTracker.setExecutionDiagnostics({
+      ...diagnostics,
+      noWriteLoopDetected: true,
+      noWriteLoopReason: reason,
+    });
+    const handoff = await this.buildHandoff(
+      this.taskTracker.getCurrentTask()!,
+      reason,
+    );
+    this.taskTracker.setHandoff(handoff);
+    this.taskTracker.setMode("blocked");
+    this.isStreaming = false;
+    this.update({
+      isStreaming: false,
+      mode: "blocked",
+      handoff,
+      degradedGuardrails: [
+        ...this.state.degradedGuardrails,
+        "Stopped a Word task after repeated pre-write inspection with no write attempt.",
+      ],
+      activeTask: this.taskTracker.getCurrentTask(),
+      error: null,
+    });
+    await this.persistSessionState();
+    this.agent?.abort();
+    return true;
   }
 
   getAvailableProviders(): string[] {
@@ -1005,9 +1239,13 @@ export class AgentRuntime {
         });
         if (event.message.role === "assistant") {
           const assistantMsg = event.message as AssistantMessage;
+          const controlledAbort =
+            assistantMsg.stopReason === "aborted" &&
+            this.interruptedStreamingReason === "inspection_budget_exhausted";
           const isError =
-            assistantMsg.stopReason === "error" ||
-            assistantMsg.stopReason === "aborted";
+            !controlledAbort &&
+            (assistantMsg.stopReason === "error" ||
+              assistantMsg.stopReason === "aborted");
           const streamId = this.streamingMessageId;
 
           this.updateMessages(
@@ -1015,7 +1253,7 @@ export class AgentRuntime {
               const messages = [...msgs];
               const idx = messages.findIndex((m) => m.id === streamId);
 
-              if (isError) {
+              if (isError || controlledAbort) {
                 if (idx !== -1) {
                   messages.splice(idx, 1);
                 }
@@ -1047,6 +1285,7 @@ export class AgentRuntime {
       case "tool_execution_start": {
         this.flushStreamingBuffer();
         this.taskTracker.recordToolCall(event.toolCallId);
+        this.update({ activeTask: this.taskTracker.getCurrentTask() });
         this.emitBridgeEvent("tool:started", {
           toolCallId: event.toolCallId,
           toolName: event.toolName,
@@ -1143,6 +1382,11 @@ export class AgentRuntime {
           resultText,
           timestamp: Date.now(),
         });
+        const diagnostics = this.deriveExecutionDiagnostics(
+          this.taskTracker.getCurrentTask(),
+        );
+        this.taskTracker.setExecutionDiagnostics(diagnostics);
+        this.update({ activeTask: this.taskTracker.getCurrentTask() });
 
         if (event.isError) {
           this.emitBridgeEvent("tool:failed", {
@@ -1181,6 +1425,7 @@ export class AgentRuntime {
           }
           return messages;
         });
+        void this.maybeInterruptNoWriteLoop();
         break;
       }
       case "agent_end": {
@@ -1188,6 +1433,10 @@ export class AgentRuntime {
         this.isStreaming = false;
         this.streamingMessageId = null;
         this.update({ isStreaming: false });
+        if (this.interruptedStreamingReason) {
+          this.interruptedStreamingReason = null;
+          break;
+        }
         this.onStreamingEnd();
         break;
       }
@@ -1501,6 +1750,7 @@ export class AgentRuntime {
           handoff,
           activeTask: this.taskTracker.getCurrentTask(),
         });
+        await this.persistSessionState();
         return;
       }
 
@@ -1524,6 +1774,7 @@ export class AgentRuntime {
           handoff,
           activeTask: this.taskTracker.getCurrentTask(),
         });
+        await this.persistSessionState();
         return;
       }
 
@@ -1602,7 +1853,7 @@ export class AgentRuntime {
     );
   }
 
-  clearMessages() {
+  async clearMessages() {
     this.abort();
     this.agent?.reset();
     resetVfs();
@@ -1612,7 +1863,7 @@ export class AgentRuntime {
     this.patternRegistry.deactivateAll();
     if (this.currentSessionId) {
       const rootThread = this.buildRootThread(null, null);
-      Promise.all([
+      await Promise.all([
         saveSession(this.currentSessionId, []),
         saveVfsFiles(this.currentSessionId, []),
         deletePlanRecords(this.currentSessionId),
@@ -1621,9 +1872,8 @@ export class AgentRuntime {
         deleteThreadSummaries(this.currentSessionId),
         deleteCompletionArtifacts(this.currentSessionId),
         deleteCompactionArtifacts(this.currentSessionId),
-      ])
-        .then(() => saveThreadSummary(this.currentSessionId!, rootThread))
-        .catch(console.error);
+      ]);
+      await saveThreadSummary(this.currentSessionId, rootThread);
     }
     this.update({
       messages: [],
@@ -1840,7 +2090,6 @@ export class AgentRuntime {
   private async onStreamingEnd() {
     if (!this.currentSessionId) return;
     const sessionId = this.currentSessionId;
-    const agentMessages = this.agent?.state.messages ?? [];
     try {
       const taskSummary = this.state.error
         ? this.state.error
@@ -1875,12 +2124,8 @@ export class AgentRuntime {
               createdAt: Date.now(),
             }
           : null;
-      const vfsFiles = await snapshotVfs();
       await Promise.all([
-        saveSession(sessionId, agentMessages),
-        saveVfsFiles(sessionId, vfsFiles),
-        this.planManager.persist(sessionId),
-        this.taskTracker.persist(sessionId),
+        this.persistSessionState(sessionId),
         this.reflectionEngine.persist(sessionId),
         completionArtifact
           ? createCompletionArtifact(sessionId, completionArtifact)
