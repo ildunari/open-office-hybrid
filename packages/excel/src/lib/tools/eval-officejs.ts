@@ -7,7 +7,6 @@ import {
 import { Type } from "@sinclair/typebox";
 import type { DirtyRange } from "../dirty-tracker";
 import { createTrackedContext } from "../excel/tracked-context";
-import { buildEvalOfficeJsPayload } from "./output-shaping";
 import { defineTool, toolError, toolSuccess } from "./types";
 
 /* global Excel */
@@ -50,7 +49,7 @@ export const evalOfficeJsTool = defineTool({
       }),
     ),
   }),
-  execute: async (toolCallId, params) => {
+  execute: async (_toolCallId, params) => {
     try {
       let dirtyRanges: DirtyRange[] = [];
 
@@ -74,14 +73,14 @@ export const evalOfficeJsTool = defineTool({
         dirtyRanges = [{ sheetId: -1, range: "*" }];
       }
 
-      return toolSuccess(
-        await buildEvalOfficeJsPayload(
-          toolCallId,
-          result,
-          dirtyRanges,
-          writeFile,
-        ),
-      );
+      const response: Record<string, unknown> = {
+        success: true,
+        result: result ?? null,
+      };
+      if (dirtyRanges.length > 0) {
+        response._dirtyRanges = dirtyRanges;
+      }
+      return toolSuccess(response);
     } catch (error) {
       if (error instanceof OfficeExtension.Error) {
         const parts = [error.message];
