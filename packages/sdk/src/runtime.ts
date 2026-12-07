@@ -1,7 +1,6 @@
 import {
   Agent,
   type AgentEvent,
-  type AgentMessage,
   type ThinkingLevel as AgentThinkingLevel,
   type AgentTool,
 } from "@mariozechner/pi-agent-core";
@@ -15,10 +14,7 @@ import {
   streamSimple,
 } from "@mariozechner/pi-ai";
 import type { CustomCommand } from "just-bash/browser";
-import { appendLedger, loadLedger } from "./context/compaction-ledger";
-import { ContextCompactor } from "./context/compactor";
 import { ContextManager } from "./context/manager";
-import type { CompactionLedgerEntry, CompactionSummary } from "./context/types";
 import {
   type Disposable,
   HookRegistry,
@@ -256,24 +252,6 @@ export interface RuntimeState {
   activeVerifierIds: string[];
 }
 
-function getOutputAdapterText(details: unknown): string | undefined {
-  if (!details || typeof details !== "object") return undefined;
-  const outputAdapter = (details as { outputAdapter?: { text?: string } })
-    .outputAdapter;
-  return typeof outputAdapter?.text === "string"
-    ? outputAdapter.text
-    : undefined;
-}
-
-function getPreferredToolResultText(
-  resultText: string,
-  resultSummary: string | undefined,
-  isError: boolean,
-): string {
-  if (isError) return resultText;
-  return resultSummary ?? resultText;
-}
-
 type StateListener = (state: RuntimeState) => void;
 
 const INITIAL_STATS: SessionStats = { ...deriveStats([]), contextWindow: 0 };
@@ -458,7 +436,6 @@ export class AgentRuntime {
   private taskTracker = new TaskTracker();
   private reflectionEngine = new ReflectionEngine();
   private contextManager = new ContextManager();
-  private readonly compactor = new ContextCompactor();
   private patternRegistry = new PatternRegistry();
   private verificationEngine = new VerificationEngine();
   private listeners: Set<StateListener> = new Set();
@@ -1064,187 +1041,6 @@ export class AgentRuntime {
     return compacted;
   }
 
-  /**
-   * Compact the current context window by summarizing the message history and
-   * replacing the agent's message array with a minimal recovery set.
-   *
-   * `trigger` distinguishes user-initiated compaction from the auto-trigger
-   * that fires when context usage crosses the 90 % threshold.
-   */
-  private isCompacting = false;
-
-  async compactContext(
-    trigger: "auto" | "manual" = "manual",
-  ): Promise<boolean> {
-    if (!this.agent || !this.currentSessionId) return false;
-    if (this.state.isStreaming) return false;
-    if (this.isCompacting) return false; // serialization guard
-
-    this.isCompacting = true;
-    try {
-      return await this.doCompaction(trigger);
-    } finally {
-      this.isCompacting = false;
-    }
-  }
-
-  private async doCompaction(trigger: "auto" | "manual"): Promise<boolean> {
-    const messages = this.agent!.state.messages ?? [];
-    if (messages.length < 4) return false;
-
-    const usage = this.state.sessionStats.lastInputTokens;
-    const ctxWindow = this.state.sessionStats.contextWindow;
-    const isEmergency = this.contextManager.shouldEmergencyCompact(
-      usage,
-      ctxWindow,
-    );
-
-    try {
-      let rebuiltMessages: AgentMessage[];
-
-      if (isEmergency) {
-        const fallbackSummary: CompactionSummary = {
-          decisions: [],
-          constraints: [],
-          progress: [
-            "Emergency compaction — prior context was dropped to prevent session loss.",
-          ],
-          currentState:
-            "Context was critically full. Continuing with minimal history.",
-          nextSteps: [],
-          sourceMessageCount: messages.length,
-          timestamp: Date.now(),
-        };
-        rebuiltMessages = this.compactor.rebuildMessages(
-          fallbackSummary,
-          messages,
-          {
-            plan: this.planManager.getActivePlan(),
-            task: this.taskTracker.getCurrentTask(),
-          },
-          2,
-        );
-      } else {
-        const filtered = this.compactor.preFilter(messages);
-        const ledger = await loadLedger(this.currentSessionId!);
-        const prompt = this.compactor.buildSummarizerPrompt(filtered, ledger);
-
-        const cfg = this.config ?? this.state.providerConfig;
-        if (!cfg) {
-          console.warn(
-            "[office-agents] compactContext skipped because provider config is missing.",
-          );
-          return false;
-        }
-
-        const apiKey = await this.getActiveApiKey(cfg);
-        let baseModel: Model<Api>;
-        try {
-          baseModel = (getModel as (p: string, m: string) => Model<Api>)(
-            cfg.provider,
-            cfg.model,
-          );
-        } catch {
-          return false;
-        }
-
-        const stream = streamSimple(
-          baseModel,
-          {
-            messages: [
-              {
-                role: "user",
-                content: prompt,
-                timestamp: Date.now(),
-              },
-            ],
-          },
-          { apiKey },
-        );
-
-        const assistantMsg = await stream.result();
-        const responseText = assistantMsg.content
-          .filter((b): b is { type: "text"; text: string } => b.type === "text")
-          .map((b) => b.text)
-          .join("");
-
-        const summary = this.compactor.parseSummary(
-          responseText,
-          messages.length,
-        );
-
-        // Abort if summarizer returned garbage — don't destroy history with empty summary
-        if (!summary.currentState || summary.currentState.length < 10) {
-          console.warn(
-            "[Runtime] Summarizer returned weak summary, aborting compaction.",
-          );
-          return false;
-        }
-
-        rebuiltMessages = this.compactor.rebuildMessages(
-          summary,
-          messages,
-          {
-            plan: this.planManager.getActivePlan(),
-            task: this.taskTracker.getCurrentTask(),
-          },
-          3,
-        );
-
-        const ledgerEntry: CompactionLedgerEntry = {
-          id: crypto.randomUUID(),
-          summary,
-          cascadeDepth: (ledger[ledger.length - 1]?.cascadeDepth ?? 0) + 1,
-          createdAt: Date.now(),
-        };
-        await appendLedger(this.currentSessionId!, ledgerEntry);
-      }
-
-      this.agent!.replaceMessages(rebuiltMessages);
-
-      const chatMessages = agentMessagesToChatMessages(rebuiltMessages);
-      const stats = deriveStats(rebuiltMessages);
-
-      const activeThreadId =
-        this.state.activeThreadId ?? this.state.threads[0]?.id ?? null;
-
-      const artifact: CompactionArtifact = {
-        id: crypto.randomUUID(),
-        threadId: activeThreadId ?? "default",
-        summary: `Context compacted (${trigger}): ${messages.length} → ${rebuiltMessages.length} messages`,
-        sourceTaskIds: this.state.activeTask?.id
-          ? [this.state.activeTask.id]
-          : [],
-        createdAt: Date.now(),
-      };
-      await createCompactionArtifact(this.currentSessionId!, artifact);
-
-      this.update({
-        messages: chatMessages,
-        sessionStats: { ...this.state.sessionStats, ...stats },
-        compactionState: {
-          artifactCount: (this.state.compactionState?.artifactCount ?? 0) + 1,
-          lastCompactedThreadId: activeThreadId,
-          updatedAt: Date.now(),
-        },
-      });
-
-      // Persist session so compacted messages survive reload
-      await this.persistSessionState();
-
-      this.emitBridgeEvent("context:compacted", {
-        artifactCount: (this.state.compactionState?.artifactCount ?? 0) + 1,
-        threadId: activeThreadId ?? null,
-      });
-
-      return true;
-    } catch (error) {
-      console.error("[Runtime] Compaction failed:", error);
-      // No retry — failed compaction should not recurse
-      return false;
-    }
-  }
-
   approvePending() {
     return this.approveActivePlan();
   }
@@ -1786,7 +1582,6 @@ export class AgentRuntime {
       case "tool_execution_end": {
         this.flushStreamingBuffer();
         let resultText: string;
-        let resultSummary: string | undefined;
         let resultImages: { data: string; mimeType: string }[] | undefined;
         if (typeof event.result === "string") {
           resultText = event.result;
@@ -1794,7 +1589,6 @@ export class AgentRuntime {
           event.result?.content &&
           Array.isArray(event.result.content)
         ) {
-          const outputAdapterText = getOutputAdapterText(event.result.details);
           resultText = event.result.content
             .filter((c: { type: string }) => c.type === "text")
             .map((c: { text: string }) => c.text)
@@ -1806,36 +1600,18 @@ export class AgentRuntime {
               mimeType: c.mimeType,
             }));
           if (images.length > 0) resultImages = images;
-          if (outputAdapterText) {
-            resultSummary = outputAdapterText;
-          } else if (!resultText.trim()) {
-            resultText = "";
-          }
         } else {
-          resultSummary = getOutputAdapterText(
-            (event.result as { details?: unknown }).details,
-          );
           resultText = JSON.stringify(event.result, null, 2);
         }
-        const displayResultText = getPreferredToolResultText(
-          resultText,
-          resultSummary,
-          event.isError,
-        );
 
         if (!event.isError && this.followMode) {
-          this.adapter.onToolResult?.(
-            event.toolCallId,
-            displayResultText,
-            false,
-          );
+          this.adapter.onToolResult?.(event.toolCallId, resultText, false);
         }
         this.taskTracker.recordToolExecution({
           toolCallId: event.toolCallId,
           toolName: event.toolName,
           isError: event.isError,
           resultText,
-          resultSummary,
           timestamp: Date.now(),
         });
         const diagnostics = this.deriveExecutionDiagnostics(
@@ -1852,7 +1628,7 @@ export class AgentRuntime {
           this.emitBridgeEvent("tool:failed", {
             toolCallId: event.toolCallId,
             toolName: event.toolName,
-            error: displayResultText,
+            error: resultText,
           });
         } else {
           this.emitBridgeEvent("tool:completed", {
@@ -1875,7 +1651,7 @@ export class AgentRuntime {
                 parts[partIdx] = {
                   ...part,
                   status: event.isError ? "error" : "complete",
-                  result: displayResultText,
+                  result: resultText,
                   images: resultImages,
                 };
                 messages[i] = { ...msg, parts };
@@ -2645,16 +2421,6 @@ export class AgentRuntime {
       }
       await this.refreshInstructionSources();
       this.bumpVfs();
-
-      // Auto-compact: trigger compaction when context usage reaches 90 %
-      const autoUsage = this.state.sessionStats.lastInputTokens;
-      const autoWindow = this.state.sessionStats.contextWindow;
-      if (
-        autoWindow > 0 &&
-        this.contextManager.shouldCompact(autoUsage, autoWindow)
-      ) {
-        await this.compactContext("auto");
-      }
     } catch (e) {
       console.error("[Runtime] Failed to save session:", e);
       this.update({

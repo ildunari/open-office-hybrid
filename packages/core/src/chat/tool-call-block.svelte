@@ -20,7 +20,7 @@
 
   let { part }: Props = $props();
   const chat = getChatContext();
-  const runtimeState = chat.state;
+  const configState = chat.config;
   let lastDefaultExpanded = $state(false);
   let isExpanded = $state(false);
 
@@ -65,8 +65,7 @@
   const ToolExtras = $derived(chat.adapter.ToolExtras);
   const split = $derived(splitArgs(part.args));
   const hasRestArgs = $derived(Object.keys(split.rest).length > 0);
-  const restArgsJson = $derived(JSON.stringify(split.rest, null, 2));
-  const restArgsMarkdown = $derived(`\`\`\`json\n${restArgsJson}\n\`\`\``);
+  const restArgsJson = $derived(hasRestArgs ? JSON.stringify(split.rest, null, 2) : "");
   let cachedResultRaw: string | undefined;
   let cachedResultClean: string | undefined;
   const resultText = $derived.by(() => {
@@ -90,7 +89,7 @@
   });
 
   $effect(() => {
-    const nextDefault = $runtimeState.providerConfig?.expandToolCalls ?? false;
+    const nextDefault = $configState.providerConfig?.expandToolCalls ?? false;
     if (nextDefault !== lastDefaultExpanded) {
       lastDefaultExpanded = nextDefault;
       isExpanded = nextDefault;
@@ -146,7 +145,7 @@
           </div>
           <div class="max-h-32 overflow-y-auto">
             <MarkdownContent
-              text={restArgsMarkdown}
+              text={`\`\`\`json\n${restArgsJson}\n\`\`\``}
               isStreaming={isStreaming}
             />
           </div>

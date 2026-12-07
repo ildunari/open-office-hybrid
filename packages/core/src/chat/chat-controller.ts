@@ -6,22 +6,36 @@ import {
   type ProviderConfig,
   type RuntimeState,
 } from "@office-agents/sdk";
-import { get, type Writable, writable } from "svelte/store";
+import { get, type Readable, type Writable, writable } from "svelte/store";
 import type { AppAdapter, BridgeRuntimeStateLike } from "./app-adapter";
 
-type ChatMessagesState = Pick<RuntimeState, "messages" | "isStreaming">;
-export type ChatUiState = Omit<RuntimeState, "messages"> & {
-  messageCount: number;
-};
+/**
+ * High-frequency slice: fields that change on every streaming token.
+ * Subscribers to this store (message-list, chat-input) re-render at token rate.
+ */
+export interface MessagesSlice {
+  messages: RuntimeState["messages"];
+  isStreaming: RuntimeState["isStreaming"];
+  sessionStats: RuntimeState["sessionStats"];
+}
+
+/**
+ * Low-frequency slice: fields that change on user action (config, sessions, approvals, etc.).
+ * Subscribers to this store only re-render on user-initiated changes.
+ */
+export type ConfigSlice = Omit<RuntimeState, "messages" | "isStreaming" | "sessionStats">;
 
 export class ChatController {
-  readonly state: Writable<ChatUiState>;
-  readonly messagesState: Writable<ChatMessagesState>;
+  /** @deprecated Use `messages` and `config` for fine-grained subscriptions. */
+  readonly state: Writable<RuntimeState>;
+  /** High-frequency: messages + streaming flag + session stats. */
+  readonly messages: Writable<MessagesSlice>;
+  /** Low-frequency: everything else. Only fires when a non-message field actually changes. */
+  readonly config: Writable<ConfigSlice>;
   adapter: AppAdapter;
   #runtime: AgentRuntime;
   #unsubscribe: (() => void) | null = null;
-  #stateSnapshot: ChatUiState;
-  #messagesSnapshot: ChatMessagesState;
+  #prevConfigRef: ConfigSlice | null = null;
   readonly #bridgeRuntimeState = (): BridgeRuntimeStateLike =>
     this.#runtime.getRuntimeStateSlice();
 
@@ -33,22 +47,26 @@ export class ChatController {
 
     this.#runtime = new AgentRuntime(adapter);
     this.#attachBridgeRuntimeState(adapter);
-    const initialState = this.#runtime.getState();
-    this.#stateSnapshot = this.#selectUiState(initialState);
-    this.#messagesSnapshot = this.#selectMessagesState(initialState);
-    this.state = writable(this.#stateSnapshot);
-    this.messagesState = writable(this.#messagesSnapshot);
-    this.#unsubscribe = this.#runtime.subscribe((next) =>
-      this.#syncStateStores(next),
-    );
+    const init = this.#runtime.getState();
+    this.state = writable(init);
+    this.messages = writable(pickMessages(init));
+    const initConfig = pickConfig(init);
+    this.config = writable(initConfig);
+    this.#prevConfigRef = initConfig;
+    this.#unsubscribe = this.#runtime.subscribe((next) => {
+      this.state.set(next);
+      this.messages.set(pickMessages(next));
+      const nextConfig = pickConfig(next);
+      if (!shallowEqualConfig(this.#prevConfigRef!, nextConfig)) {
+        this.#prevConfigRef = nextConfig;
+        this.config.set(nextConfig);
+      }
+    });
     this.#runtime.init();
   }
 
   get snapshot() {
-    return {
-      ...get(this.state),
-      ...get(this.messagesState),
-    } satisfies RuntimeState;
+    return get(this.state);
   }
 
   get availableProviders() {
@@ -172,10 +190,6 @@ export class ChatController {
     return this.#runtime.uninstallSkill(name);
   }
 
-  compactContext() {
-    return this.#runtime.compactContext("manual");
-  }
-
   #attachBridgeRuntimeState(adapter: AppAdapter) {
     adapter.getRuntimeState = this.#bridgeRuntimeState;
   }
@@ -185,47 +199,24 @@ export class ChatController {
       delete adapter.getRuntimeState;
     }
   }
+}
 
-  #selectUiState(state: RuntimeState): ChatUiState {
-    const { messages, ...rest } = state;
-    return {
-      ...rest,
-      messageCount: messages.length,
-    };
+function pickMessages(s: RuntimeState): MessagesSlice {
+  return { messages: s.messages, isStreaming: s.isStreaming, sessionStats: s.sessionStats };
+}
+
+function pickConfig(s: RuntimeState): ConfigSlice {
+  const { messages: _, isStreaming: _s, sessionStats: _ss, ...rest } = s;
+  return rest;
+}
+
+/** Shallow reference equality on top-level keys — cheap and sufficient for detecting real changes. */
+function shallowEqualConfig(a: ConfigSlice, b: ConfigSlice): boolean {
+  const keysA = Object.keys(a) as (keyof ConfigSlice)[];
+  const keysB = Object.keys(b) as (keyof ConfigSlice)[];
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false;
   }
-
-  #selectMessagesState(state: RuntimeState): ChatMessagesState {
-    return {
-      messages: state.messages,
-      isStreaming: state.isStreaming,
-    };
-  }
-
-  #syncStateStores(next: RuntimeState) {
-    const nextMessages = this.#selectMessagesState(next);
-    if (
-      nextMessages.messages !== this.#messagesSnapshot.messages ||
-      nextMessages.isStreaming !== this.#messagesSnapshot.isStreaming
-    ) {
-      this.#messagesSnapshot = nextMessages;
-      this.messagesState.set(nextMessages);
-    }
-
-    const nextUiState = this.#selectUiState(next);
-    if (this.#hasUiStateChanged(nextUiState)) {
-      this.#stateSnapshot = nextUiState;
-      this.state.set(nextUiState);
-    }
-  }
-
-  #hasUiStateChanged(next: ChatUiState): boolean {
-    const prev = this.#stateSnapshot;
-    const keys = Object.keys(next) as Array<keyof ChatUiState>;
-    for (const key of keys) {
-      if (prev[key] !== next[key]) {
-        return true;
-      }
-    }
-    return false;
-  }
+  return true;
 }

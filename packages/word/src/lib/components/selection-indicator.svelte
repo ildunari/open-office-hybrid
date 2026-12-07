@@ -10,7 +10,6 @@
   }
 
   let selection = $state<SelectionState | null>(null);
-  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   function getSelectionState(): Promise<SelectionState> {
     return Word.run(async (context) => {
@@ -35,36 +34,20 @@
     }
   }
 
-  function scheduleRefresh() {
-    if (refreshTimer) {
-      clearTimeout(refreshTimer);
-    }
-    refreshTimer = setTimeout(() => {
-      refreshTimer = null;
-      void refresh();
-    }, 300);
-  }
-
   onMount(() => {
     void refresh();
 
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     const handleSelectionChanged = () => {
-      scheduleRefresh();
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => { void refresh(); }, 300);
     };
 
-    const detach = bindOfficeDocumentHandler(
+    return bindOfficeDocumentHandler(
       Office?.context?.document,
       Office.EventType.DocumentSelectionChanged,
       handleSelectionChanged,
     );
-
-    return () => {
-      if (refreshTimer) {
-        clearTimeout(refreshTimer);
-        refreshTimer = null;
-      }
-      detach();
-    };
   });
 </script>
 

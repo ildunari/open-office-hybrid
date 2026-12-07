@@ -50,9 +50,11 @@
       | ((args: Excel.WorksheetActivatedEventArgs) => Promise<void>)
       | null = null;
 
+    let selectionDebounce: ReturnType<typeof setTimeout> | null = null;
     Excel.run(async (context) => {
       selectionHandler = async () => {
-        await refresh();
+        if (selectionDebounce) clearTimeout(selectionDebounce);
+        selectionDebounce = setTimeout(() => { void refresh(); }, 300);
       };
       activatedHandler = async () => {
         await refresh();

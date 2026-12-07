@@ -35,7 +35,7 @@
   import { getChatContext } from "./chat-runtime-context";
 
   const chat = getChatContext();
-  const runtimeState = chat.state;
+  const configState = chat.config;
   const adapter = chat.adapter;
 
   let folderInputRef = $state<HTMLInputElement | null>(null);
@@ -74,10 +74,10 @@
   );
   let oauthCodeInput = $state("");
 
-  const followMode = $derived($runtimeState.providerConfig?.followMode ?? true);
-  const permissionMode = $derived($runtimeState.permissionMode);
+  const followMode = $derived($configState.providerConfig?.followMode ?? true);
+  const permissionMode = $derived($configState.permissionMode);
   const expandToolCalls = $derived(
-    $runtimeState.providerConfig?.expandToolCalls ?? false,
+    $configState.providerConfig?.expandToolCalls ?? false,
   );
   const isCustom = $derived(provider === "custom");
   const models = $derived(
@@ -95,7 +95,7 @@
   const needsExaKey = $derived(
     webSearchProvider === "exa" || webFetchProvider === "exa",
   );
-  const isConfigured = $derived($runtimeState.providerConfig !== null);
+  const isConfigured = $derived($configState.providerConfig !== null);
   const showApiKeyInput = $derived(!(hasOAuth && authMethod === "oauth"));
 
   const inputStyle =
@@ -190,8 +190,8 @@
       followMode,
       expandToolCalls,
       permissionMode,
-      capabilityBoundaryMode: $runtimeState.capabilityBoundary.mode,
-      approvalPolicyMode: $runtimeState.approvalPolicy.mode,
+      capabilityBoundaryMode: $configState.capabilityBoundary.mode,
+      approvalPolicyMode: $configState.approvalPolicy.mode,
       apiType: nextApiType,
       customBaseUrl: nextCustomBaseUrl,
       customContextWindow: nextCustomContextWindow,
@@ -888,12 +888,12 @@
         <Check size={12} class="text-(--chat-success)" />
         <span class="text-(--chat-text-secondary)">
           Using
-          {#if $runtimeState.providerConfig?.provider === "custom"}
-            custom ({$runtimeState.providerConfig?.apiType})
+          {#if $configState.providerConfig?.provider === "custom"}
+            custom ({$configState.providerConfig?.apiType})
           {:else}
-            {$runtimeState.providerConfig?.provider}
+            {$configState.providerConfig?.provider}
           {/if}
-          {$runtimeState.providerConfig?.authMethod === "oauth" ? " via OAuth" : ""}
+          {$configState.providerConfig?.authMethod === "oauth" ? " via OAuth" : ""}
         </span>
       {:else}
         <span class="text-(--chat-text-muted)">
@@ -909,9 +909,9 @@
     </div>
 
     <div class="space-y-3">
-      {#if $runtimeState.skills.length > 0}
+      {#if $configState.skills.length > 0}
         <div class="space-y-1">
-          {#each $runtimeState.skills as skill (skill.name)}
+          {#each $configState.skills as skill (skill.name)}
             <div
               class="flex items-start justify-between gap-2 px-3 py-2 bg-(--chat-input-bg) border border-(--chat-border)"
               style="border-radius: var(--chat-radius)"

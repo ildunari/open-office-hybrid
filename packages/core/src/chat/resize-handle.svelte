@@ -26,8 +26,8 @@
   let dragging = $state(false);
   let startY = 0;
   let startHeight = 0;
-  let pendingHeight: number | null = null;
-  let resizeFrame: number | null = null;
+  let rafId: number | null = null;
+  let lastClientY = 0;
 
   function onPointerDown(e: PointerEvent) {
     const el = target();
@@ -43,38 +43,28 @@
   }
 
   function onPointerMove(e: PointerEvent) {
-    const el = target();
-    if (!el) return;
-    const delta = direction === "above" ? e.clientY - startY : startY - e.clientY;
-    pendingHeight = Math.min(max, Math.max(min, startHeight + delta));
-    if (resizeFrame !== null) return;
-    resizeFrame = requestAnimationFrame(() => {
-      resizeFrame = null;
-      const nextTarget = target();
-      if (!nextTarget || pendingHeight === null) return;
-      nextTarget.style.height = `${pendingHeight}px`;
-      nextTarget.style.maxHeight = `${pendingHeight}px`;
+    lastClientY = e.clientY;
+    if (rafId !== null) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      const el = target();
+      if (!el) return;
+      const delta = direction === "above" ? lastClientY - startY : startY - lastClientY;
+      const newHeight = Math.min(max, Math.max(min, startHeight + delta));
+      el.style.height = `${newHeight}px`;
+      el.style.maxHeight = `${newHeight}px`;
     });
   }
 
   function onPointerUp() {
     dragging = false;
+    if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
     document.removeEventListener("pointermove", onPointerMove);
     document.removeEventListener("pointerup", onPointerUp);
     document.body.style.cursor = "";
     document.body.style.userSelect = "";
-    if (resizeFrame !== null) {
-      cancelAnimationFrame(resizeFrame);
-      resizeFrame = null;
-    }
-    const nextHeight = pendingHeight;
-    pendingHeight = null;
     const el = target();
     if (el) {
-      if (nextHeight !== null) {
-        el.style.height = `${nextHeight}px`;
-        el.style.maxHeight = `${nextHeight}px`;
-      }
       emitBridgeUIEvent("ui:resize", { target: "resize-handle", height: el.getBoundingClientRect().height });
     }
   }

@@ -21,7 +21,7 @@
   const EXCLUDED_PREFIXES = ["/bin/", "/usr/", "/dev/", "/proc/"];
 
   const chat = getChatContext();
-  const runtimeState = chat.state;
+  const configState = chat.config;
 
   let files = $state<VfsFile[]>([]);
   let loading = $state(false);
@@ -82,25 +82,23 @@
     try {
       const vfs = getVfs();
       const allPaths = vfs.getAllPaths();
-      const stats = await Promise.all(
-        allPaths.map(async (path) => {
-          if (!isUserFile(path)) return null;
+      const userPaths = allPaths.filter(isUserFile);
+
+      const settled = await Promise.all(
+        userPaths.map(async (path) => {
           try {
             const stat = await vfs.stat(path);
-            if (!stat.isFile) return null;
-            return {
-              path,
-              name: path.split("/").pop() ?? path,
-              size: stat.size,
-            } satisfies VfsFile;
+            if (stat.isFile) {
+              return { path, name: path.split("/").pop() ?? path, size: stat.size } satisfies VfsFile;
+            }
           } catch {
-            return null;
+            // skip invalid entries
           }
+          return null;
         }),
       );
 
-      const result = stats.filter((file): file is VfsFile => file !== null);
-
+      const result = settled.filter((f): f is VfsFile => f !== null);
       result.sort((a, b) => a.path.localeCompare(b.path));
       files = result;
     } finally {
@@ -161,7 +159,7 @@
   });
 
   $effect(() => {
-    $runtimeState.vfsInvalidatedAt;
+    $configState.vfsInvalidatedAt;
     void refresh();
   });
 </script>
