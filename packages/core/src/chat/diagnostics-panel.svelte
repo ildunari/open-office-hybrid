@@ -1,13 +1,11 @@
 <script lang="ts">
+  import type { RuntimeState } from "@office-agents/sdk";
   import { ChevronDown } from "lucide-svelte";
-  import {
-    buildDiagnosticsModel,
-    type DiagnosticsStateInput,
-  } from "./diagnostics";
+  import { buildDiagnosticsModel } from "./diagnostics";
   import { emitBridgeUIEvent } from "./bridge-ui-events.js";
 
   interface Props {
-    runtimeState: DiagnosticsStateInput;
+    runtimeState: RuntimeState;
     initiallyExpanded?: boolean;
   }
 
@@ -15,16 +13,8 @@
   let expanded = $state(false);
   let hasToggled = $state(false);
   const isExpanded = $derived(hasToggled ? expanded : initiallyExpanded);
-  const summary = $derived({
-    instructionSourceCount: runtimeState.instructionSources.length,
-    activeHookCount: runtimeState.activeHookNames.length,
-    activePatternCount: runtimeState.activePatternMetadata.length,
-    activeVerifierCount: runtimeState.activeVerifierIds.length,
-  });
 
-  const model = $derived.by(() =>
-    isExpanded ? buildDiagnosticsModel(runtimeState) : null,
-  );
+  const model = $derived(buildDiagnosticsModel(runtimeState));
 
   function formatWhen(timestamp?: number | null): string {
     if (!timestamp) return "n/a";
@@ -51,7 +41,7 @@
         diagnostics
       </div>
       <div class="text-xs text-(--chat-text-primary) mt-0.5 truncate">
-        {summary.instructionSourceCount} instruction sources, {summary.activeHookCount} hooks, {summary.activePatternCount} patterns, {summary.activeVerifierCount} verifiers
+        {model.instructionSources.length} instruction sources, {model.activeHooks.length} hooks, {model.activePatterns.length} patterns, {model.activeVerifierIds.length} verifiers
       </div>
     </div>
     <ChevronDown
@@ -61,23 +51,21 @@
   </button>
 
   {#if isExpanded}
-    {@const expandedModel = model}
-    {#if expandedModel}
     <div class="panel-expandable mt-3 grid gap-3 text-[11px]">
       <section class="grid gap-1 min-w-0">
         <div class="uppercase tracking-wider text-(--chat-text-muted)">runtime truth</div>
         <div class="text-(--chat-text-primary) break-words">
-          mode: {expandedModel.runtimeTruth.mode}
+          mode: {model.runtimeTruth.mode}
         </div>
         <div class="text-(--chat-text-primary) break-words">
-          task phase: {expandedModel.runtimeTruth.taskPhase}
+          task phase: {model.runtimeTruth.taskPhase}
         </div>
         <div class="text-(--chat-text-primary) break-words">
           waiting:
-          {#if expandedModel.runtimeTruth.waitingState}
-            {expandedModel.runtimeTruth.waitingState}
-            {#if expandedModel.runtimeTruth.waitingReason}
-              {" - "}{expandedModel.runtimeTruth.waitingReason}
+          {#if model.runtimeTruth.waitingState}
+            {model.runtimeTruth.waitingState}
+            {#if model.runtimeTruth.waitingReason}
+              {" - "}{model.runtimeTruth.waitingReason}
             {/if}
           {:else}
             none
@@ -85,17 +73,17 @@
         </div>
         <div class="text-(--chat-text-primary) break-words">
           handoff:
-          {expandedModel.runtimeTruth.handoffSummary ?? "none"}
+          {model.runtimeTruth.handoffSummary ?? "none"}
         </div>
         <div class="text-(--chat-text-primary) break-words">
           next action:
-          {expandedModel.runtimeTruth.nextRecommendedAction ?? "none"}
+          {model.runtimeTruth.nextRecommendedAction ?? "none"}
         </div>
         <div class="text-(--chat-text-primary) break-words">
           verification:
-          {#if expandedModel.runtimeTruth.verificationStatus}
-            {expandedModel.runtimeTruth.verificationStatus}
-            {#if expandedModel.runtimeTruth.verificationRetryable}
+          {#if model.runtimeTruth.verificationStatus}
+            {model.runtimeTruth.verificationStatus}
+            {#if model.runtimeTruth.verificationRetryable}
               {" (retryable)"}
             {/if}
           {:else}
@@ -104,8 +92,8 @@
         </div>
         <div class="text-(--chat-text-primary) break-words">
           degraded guardrails:
-          {#if expandedModel.runtimeTruth.degradedGuardrails.length > 0}
-            {expandedModel.runtimeTruth.degradedGuardrails.join(" | ")}
+          {#if model.runtimeTruth.degradedGuardrails.length > 0}
+            {model.runtimeTruth.degradedGuardrails.join(" | ")}
           {:else}
             none
           {/if}
@@ -118,16 +106,16 @@
           mode: {runtimeState.permissionMode}
         </div>
         <div class="text-(--chat-text-primary) break-words">
-          boundary: {expandedModel.capabilityBoundary.mode} - {expandedModel.capabilityBoundary.description}
+          boundary: {model.capabilityBoundary.mode} - {model.capabilityBoundary.description}
         </div>
         <div class="text-(--chat-text-primary) break-words">
-          approvals: {expandedModel.approvalPolicy.mode} - {expandedModel.approvalPolicy.description}
+          approvals: {model.approvalPolicy.mode} - {model.approvalPolicy.description}
         </div>
       </section>
 
       <section class="grid gap-1 min-w-0">
         <div class="uppercase tracking-wider text-(--chat-text-muted)">instruction sources</div>
-        {#each expandedModel.instructionSources as source (source.id)}
+        {#each model.instructionSources as source (source.id)}
           <div class="rounded-sm border border-(--chat-border) px-2 py-1 min-w-0">
             <div class="text-(--chat-text-primary) break-words">
               {source.label} <span class="text-(--chat-text-muted)">({source.kind})</span>
@@ -139,25 +127,25 @@
 
       <section class="grid gap-1 min-w-0">
         <div class="uppercase tracking-wider text-(--chat-text-muted)">prompt provenance</div>
-        {#if expandedModel.promptProvenance}
+        {#if model.promptProvenance}
           <div class="text-(--chat-text-primary) break-words">
-            provider/model: {expandedModel.promptProvenance.provider} / {expandedModel.promptProvenance.model}
+            provider/model: {model.promptProvenance.provider} / {model.promptProvenance.model}
           </div>
           <div class="text-(--chat-text-primary) break-words">
-            provider family: {expandedModel.promptProvenance.providerFamily}
+            provider family: {model.promptProvenance.providerFamily}
           </div>
           <div class="text-(--chat-text-primary) break-words">
-            phase: {expandedModel.promptProvenance.phase}
+            phase: {model.promptProvenance.phase}
           </div>
           <div class="text-(--chat-text-primary) break-words">
             runtime notes:
-            {#if expandedModel.promptProvenance.runtimeNotes.length > 0}
-              {expandedModel.promptProvenance.runtimeNotes.join(" | ")}
+            {#if model.promptProvenance.runtimeNotes.length > 0}
+              {model.promptProvenance.runtimeNotes.join(" | ")}
             {:else}
               none
             {/if}
           </div>
-          {#each expandedModel.promptProvenance.contributors as contributor (contributor.id)}
+          {#each model.promptProvenance.contributors as contributor (contributor.id)}
             <div class="rounded-sm border border-(--chat-border) px-2 py-1 min-w-0">
               <div class="text-(--chat-text-primary) break-words">
                 {contributor.order + 1}. {contributor.label}
@@ -177,41 +165,41 @@
       <section class="grid gap-1 min-w-0">
         <div class="uppercase tracking-wider text-(--chat-text-muted)">active framework</div>
         <div class="text-(--chat-text-primary) break-words">
-          hooks: {expandedModel.activeHooks.length > 0 ? expandedModel.activeHooks.join(", ") : "none"}
+          hooks: {model.activeHooks.length > 0 ? model.activeHooks.join(", ") : "none"}
         </div>
         <div class="text-(--chat-text-primary) break-words">
           patterns:
-          {expandedModel.activePatterns.length > 0
-            ? expandedModel.activePatterns.map((pattern) => pattern.id).join(", ")
+          {model.activePatterns.length > 0
+            ? model.activePatterns.map((pattern) => pattern.id).join(", ")
             : "none"}
         </div>
         <div class="text-(--chat-text-primary) break-words">
           verifiers:
-          {expandedModel.activeVerifierIds.length > 0
-            ? expandedModel.activeVerifierIds.join(", ")
+          {model.activeVerifierIds.length > 0
+            ? model.activeVerifierIds.join(", ")
             : "none"}
         </div>
       </section>
 
       <section class="grid gap-1 min-w-0">
         <div class="uppercase tracking-wider text-(--chat-text-muted)">threads</div>
-        {#if expandedModel.activeThread}
+        {#if model.activeThread}
           <div class="text-(--chat-text-primary) break-words">
-            active: {expandedModel.activeThread.title} ({expandedModel.activeThread.status})
+            active: {model.activeThread.title} ({model.activeThread.status})
           </div>
         {:else}
           <div class="text-(--chat-text-muted)">No active thread.</div>
         {/if}
-        {#if expandedModel.otherThreads.length > 0}
+        {#if model.otherThreads.length > 0}
           <div class="text-(--chat-text-secondary) break-words">
             archived/other:
-            {expandedModel.otherThreads.map((thread) => `${thread.title} (${thread.status})`).join(", ")}
+            {model.otherThreads.map((thread) => `${thread.title} (${thread.status})`).join(", ")}
           </div>
         {/if}
         <div class="text-(--chat-text-primary) break-words">
           compaction:
-          {#if expandedModel.compactionState}
-            {expandedModel.compactionState.artifactCount} artifacts, last thread {expandedModel.compactionState.lastCompactedThreadId ?? "n/a"} at {formatWhen(expandedModel.compactionState.updatedAt)}
+          {#if model.compactionState}
+            {model.compactionState.artifactCount} artifacts, last thread {model.compactionState.lastCompactedThreadId ?? "n/a"} at {formatWhen(model.compactionState.updatedAt)}
           {:else}
             none
           {/if}
@@ -220,8 +208,8 @@
 
       <section class="grid gap-1 min-w-0">
         <div class="uppercase tracking-wider text-(--chat-text-muted)">policy trace</div>
-        {#if expandedModel.recentPolicyTrace.length > 0}
-          {#each expandedModel.recentPolicyTrace as trace (trace.id)}
+        {#if model.recentPolicyTrace.length > 0}
+          {#each model.recentPolicyTrace as trace (trace.id)}
             <div class="rounded-sm border border-(--chat-border) px-2 py-1 min-w-0">
               <div class="text-(--chat-text-primary) break-words">
                 {trace.event} -> {trace.outcome}
@@ -237,8 +225,8 @@
 
       <section class="grid gap-1 min-w-0">
         <div class="uppercase tracking-wider text-(--chat-text-muted)">completion</div>
-        {#if expandedModel.completionArtifacts.length > 0}
-          {#each expandedModel.completionArtifacts as artifact (artifact.id)}
+        {#if model.completionArtifacts.length > 0}
+          {#each model.completionArtifacts as artifact (artifact.id)}
             <div class="rounded-sm border border-(--chat-border) px-2 py-1 min-w-0">
               <div class="text-(--chat-text-primary) break-words">
                 {artifact.summary}
@@ -255,14 +243,13 @@
 
         <div class="text-(--chat-text-primary)">
           latest verification:
-          {#if expandedModel.lastVerification}
-            {expandedModel.lastVerification.status} across {expandedModel.lastVerification.results.length} suites
+          {#if model.lastVerification}
+            {model.lastVerification.status} across {model.lastVerification.results.length} suites
           {:else}
             none
           {/if}
         </div>
       </section>
     </div>
-    {/if}
   {/if}
 </div>

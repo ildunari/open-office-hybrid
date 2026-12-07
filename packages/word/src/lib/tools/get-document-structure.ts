@@ -1,5 +1,4 @@
 import { Type } from "@sinclair/typebox";
-import { buildDocumentStructurePayload } from "./output-shaping";
 import { defineTool, toolError, toolSuccess } from "./types";
 
 /* global Word */
@@ -72,13 +71,15 @@ export const getDocumentStructureTool = defineTool({
           type: cc.type,
         }));
 
-        return buildDocumentStructurePayload(
-          paragraphs.items.length,
-          sections.items.length,
+        return {
+          paragraphCount: paragraphs.items.length,
+          sectionCount: sections.items.length,
+          tableCount: tables.items.length,
+          contentControlCount: contentControls.items.length,
           headings,
-          tableInfo,
-          ccInfo,
-        );
+          tables: tableInfo,
+          contentControls: ccInfo,
+        };
       });
 
       return toolSuccess(result);
